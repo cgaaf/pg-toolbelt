@@ -232,8 +232,8 @@ const OVERRIDES: Record<string, Omit<LedgerEntry, "file" | "testName">> = {
   "integration/sensitive-and-env-dependent-handling.test.ts :: subscription: changing conninfo does not generate ALTER":
     { disposition: "ported", nextTest: "redaction-output.test.ts" },
 
-  // --- security-label-operations: proof test mirrors most kinds; enum + role
-  //     labels are the narrow remaining gaps (plan Tier 7). ---
+  // --- security-label-operations: proof test mirrors every modeled target
+  //     kind; the enum + role label gaps are closed in Tier 7. ---
   ...labelPorted([
     "label on new table",
     "label on column",
@@ -244,23 +244,14 @@ const OVERRIDES: Record<string, Omit<LedgerEntry, "file" | "testName">> = {
     "sequence label",
     "domain label",
     "composite TYPE label",
+    "enum (TYPE) label",
     "function label",
+    "role label (shared catalog)",
     "add label to new schema",
     "add label to existing schema",
     "change label value",
     "drop label",
   ]),
-  "integration/security-label-operations.test.ts :: enum (TYPE) label": {
-    disposition: "not-ported",
-    reason:
-      "Tier 7 gap — explicit enum (TYPE) label not yet exercised by security-label-proof.test.ts (KIND_CASES `type` is composite); needs a dedicated enum case.",
-  },
-  "integration/security-label-operations.test.ts :: role label (shared catalog)":
-    {
-      disposition: "not-ported",
-      reason:
-        "Tier 7 gap — role security labels are cluster-scoped; security-label-proof.test.ts is DB-scoped and does not cover roles yet.",
-    },
 
   // --- declarative-schema-export: fidelity + tree covered by export.test.ts;
   //     file co-location / path layout cases are Tier 6 (export-layout). ---
@@ -270,11 +261,17 @@ const OVERRIDES: Record<string, Omit<LedgerEntry, "file" | "testName">> = {
     "roles and extensions",
     "views and functions",
   ]),
-  ...exportLayoutGap([
-    "table with index",
+  // table satellites that v2 STILL co-locates into the table file (old intent
+  // preserved) — ported to export-layout.test.ts.
+  ...exportLayoutPorted([
     "foreign key constraints in table file",
     "triggers in table file",
     "RLS policies in table file",
+  ]),
+  // deliberate v2 path deltas (old engine asserted the opposite) — pinned as
+  // v2 behavior in export-layout.test.ts, recorded as intentional not-ported.
+  ...exportLayoutGap([
+    "table with index",
     "partitioned tables",
     "materialized views with indexes",
   ]),
@@ -334,6 +331,61 @@ const OVERRIDES: Record<string, Omit<LedgerEntry, "file" | "testName">> = {
       reason:
         "v2 suppresses them structurally: the server/foreign-table/user-mapping are parented to the owner-excluded FDW, so resolveView cascades the exclusion (no Wasm-name match needed). Residual accepted delta (Old-12): a Wasm FDW owned by a NON-system role like postgres would not be owner-excluded.",
     },
+
+  // Tier 5: policy / filter DSL → Policy v2. Predicate matching (kind, schema/
+  // name glob, not/any/all, owner, ownedByExtension) is exhaustively unit-tested
+  // in src/policy/policy.test.ts; managed-view + edgeTo + concurrentIndexes in
+  // tests/policy.test.ts. tests/policy-filter-integration.test.ts adds the two
+  // end-to-end behaviors those don't cover.
+  "integration/catalog-export-filter.test.ts :: filterCatalog keeps only objects matching the filter":
+    { disposition: "ported", nextTest: "policy-filter-integration.test.ts" },
+  "integration/catalog-export-filter.test.ts :: round-trip: filtered snapshot diffs to zero against live source with same filter":
+    { disposition: "ported", nextTest: "policy-filter-integration.test.ts" },
+  "integration/catalog-export-filter.test.ts :: round-trip matches realtime usage: schema filter survives plan":
+    { disposition: "ported", nextTest: "policy-filter-integration.test.ts" },
+  "integration/catalog-export-filter.test.ts :: filterCatalog drops pg_depend edges that touch pruned objects":
+    {
+      disposition: "merged",
+      reason:
+        "v2 prunes edges whose endpoints are projected out in excludeFactsAndDescendants; covered by src/policy/resolve-view.test.ts.",
+    },
+  "integration/catalog-export-filter.test.ts :: schema filter keeps schema even when its owner role is filtered out":
+    {
+      disposition: "merged",
+      reason:
+        "Owner is an edge in v2 (owner-as-edge); a kept schema whose owner role is excluded simply loses the owner edge — covered by owner-edge.test.ts + tests/policy.test.ts (grants to assumed roles).",
+    },
+  "integration/catalog-export-filter.test.ts :: filterCatalog rejects cascade: true with an explanatory error":
+    {
+      disposition: "not-ported",
+      reason:
+        "Old filterCatalog `cascade: true` API concept has no Policy v2 analog — projection cascades to descendants by construction (excludeFactsAndDescendants); there is no cascade flag to reject.",
+    },
+  "integration/filter-wildcard.test.ts :: */schema filters by schema across object types":
+    {
+      disposition: "merged",
+      reason:
+        "schema glob predicate + filterDeltas: src/policy/policy.test.ts (schema glob) + tests/policy-filter-integration.test.ts (schema projection roundtrip).",
+    },
+  "integration/filter-wildcard.test.ts :: objectType filters by change type": {
+    disposition: "merged",
+    reason: "kind predicate: src/policy/policy.test.ts (factMatches — kind).",
+  },
+  "integration/filter-wildcard.test.ts :: not with */schema excludes schema": {
+    disposition: "merged",
+    reason:
+      "not combinator: src/policy/policy.test.ts (factMatches — combinators).",
+  },
+  "integration/filter-wildcard.test.ts :: --filter AND-combines with integration filter":
+    {
+      disposition: "not-ported",
+      reason:
+        "CLI `--filter` AND-combine is an old-API shape; v2 composes filters via policy `extends` (src/policy/policy.test.ts flattenPolicy extends), not a CLI flag merged with the integration filter.",
+    },
+  "integration/security-label-filter.test.ts :: excludes all security_label changes when scope is negated":
+    { disposition: "ported", nextTest: "policy-filter-integration.test.ts" },
+  "integration/security-label-filter.test.ts :: provider filter excludes only matching provider":
+    { disposition: "ported", nextTest: "policy-filter-integration.test.ts" },
 
   // Tier 4: the two low-value Supabase smokes are covered, not re-ported.
   "integration/supabase-base-init.test.ts :: replays the full-stack base init before test code runs":
@@ -458,6 +510,19 @@ function exportPorted(
   return out;
 }
 
+function exportLayoutPorted(
+  names: string[],
+): Record<string, Omit<LedgerEntry, "file" | "testName">> {
+  const out: Record<string, Omit<LedgerEntry, "file" | "testName">> = {};
+  for (const n of names) {
+    out[`integration/declarative-schema-export.test.ts :: ${n}`] = {
+      disposition: "ported",
+      nextTest: "export-layout.test.ts",
+    };
+  }
+  return out;
+}
+
 function exportLayoutGap(
   names: string[],
 ): Record<string, Omit<LedgerEntry, "file" | "testName">> {
@@ -466,7 +531,7 @@ function exportLayoutGap(
     out[`integration/declarative-schema-export.test.ts :: ${n}`] = {
       disposition: "not-ported",
       reason:
-        "Tier 6 — file co-location/path layout assertion; current v2 layout differs (indexes under schemas/<>/indexes/, matviews under materialized_views/). Fidelity covered by export.test.ts; layout parity tracked for export-layout.test.ts.",
+        "Intentional v2 layout delta (Tier 6) — old engine co-located this in the table/matview file; v2 files indexes under schemas/<>/indexes/, matviews under materialized_views/, and partition children as their own tables/<child>.sql. The v2 by-object mapping is pinned by tests/export-layout.test.ts; fidelity by tests/export.test.ts.",
     };
   }
   return out;
