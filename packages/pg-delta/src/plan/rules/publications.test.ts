@@ -407,4 +407,56 @@ describe("server-based subscription (PG19)", () => {
     );
     expect(subs).toHaveLength(2);
   });
+
+  // The switch leaves the subscription disabled, so no other attribute of the
+  // same plan may enable it against the placeholder host.
+  const redactedSwitch = (
+    source: Record<string, unknown>,
+    desired: Record<string, unknown>,
+  ): string[] =>
+    subStatements(
+      planSql(
+        {
+          facts: [fdwFact, serverFact("srv"), serverSub("srv", source)],
+          edges: [usesServer("srv")],
+        },
+        {
+          facts: [
+            fdwFact,
+            serverFact("srv"),
+            subFact({
+              _serverMajor: 19,
+              conninfo: SUBSCRIPTION_CONNINFO_PLACEHOLDER,
+              ...desired,
+            }),
+          ],
+        },
+      ),
+    );
+
+  test("a redacted switch is not followed by ENABLE when enabled also changes", () => {
+    const subs = redactedSwitch({ enabled: false }, { enabled: true });
+    // already disabled on the source: no DISABLE needed either
+    expect(subs).toHaveLength(1);
+    expect(subs[0]).toMatch(/redacted/i);
+    expect(subs[0]).toContain(
+      `ALTER SUBSCRIPTION "s" CONNECTION '${SUBSCRIPTION_CONNINFO_PLACEHOLDER}'`,
+    );
+  });
+
+  test("a redacted switch disables a running subscription once, whatever enabled becomes", () => {
+    const subs = redactedSwitch({ enabled: true }, { enabled: false });
+    expect(subs[0]).toBe(`ALTER SUBSCRIPTION "s" DISABLE`);
+    expect(subs[1]).toContain(`ALTER SUBSCRIPTION "s" CONNECTION`);
+    expect(subs).toHaveLength(2);
+  });
+
+  test("a redacted switch is not re-enabled by a two_phase change", () => {
+    const subs = redactedSwitch(
+      { enabled: true, twoPhase: false },
+      { enabled: true, twoPhase: true },
+    );
+    expect(subs).toContain(`ALTER SUBSCRIPTION "s" SET (two_phase = true)`);
+    expect(subs).not.toContain(`ALTER SUBSCRIPTION "s" ENABLE`);
+  });
 });
