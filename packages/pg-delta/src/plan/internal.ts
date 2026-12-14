@@ -537,7 +537,19 @@ export function buildActionGraph(
             .some((e) => encodeId(e.to) === key);
           if (!stillRequired) {
             for (const alterer of alterersOf.get(dependentKey) ?? []) {
-              if (alterer !== index) edges.push([alterer, index]);
+              if (alterer === index) continue;
+              // a rename keeps the object: an alterer that names it by its new
+              // name (it consumes what the rename produces) runs after the
+              // rename, and this edge would close a cycle with that one
+              if (
+                isRename &&
+                (actions[alterer] as Action).consumes.some((c) =>
+                  producesKeys.has(encodeId(c)),
+                )
+              ) {
+                continue;
+              }
+              edges.push([alterer, index]);
             }
             continue;
           }

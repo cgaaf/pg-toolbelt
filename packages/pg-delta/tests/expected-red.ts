@@ -171,34 +171,6 @@ export const EXPECTED_RED: ReadonlyMap<string, RedPin> = new Map<
     "rename--table-and-column:reverse",
     { failure: "remove column:public.t.c_r" },
   ],
-  // https://github.com/supabase/pg-toolbelt/issues/637 - rename detection throws a dependency cycle: a column named by a trigger's UPDATE OF (forward)
-  [
-    "rename--column-named-by-trigger-update-of:forward",
-    {
-      failure: /dependency cycle among[\s\S]*RENAME COLUMN "c0" TO "c0_r"/,
-    },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/637 - rename detection throws a dependency cycle: a column named by a trigger's UPDATE OF (reverse)
-  [
-    "rename--column-named-by-trigger-update-of:reverse",
-    {
-      failure: /dependency cycle among[\s\S]*RENAME COLUMN "c0_r" TO "c0"/,
-    },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/637 - rename detection throws a dependency cycle: a column read by a trigger's WHEN (forward)
-  [
-    "rename--column-read-by-trigger-when:forward",
-    {
-      failure: /dependency cycle among[\s\S]*RENAME COLUMN "id" TO "id_r"/,
-    },
-  ],
-  // https://github.com/supabase/pg-toolbelt/issues/637 - rename detection throws a dependency cycle: a column read by a trigger's WHEN (reverse)
-  [
-    "rename--column-read-by-trigger-when:reverse",
-    {
-      failure: /dependency cycle among[\s\S]*RENAME COLUMN "id_r" TO "id"/,
-    },
-  ],
   // https://github.com/supabase/pg-toolbelt/issues/637 - rename detection throws a dependency cycle: a composite type a column uses (forward)
   [
     "rename--composite-type-used-by-column:forward",
