@@ -86,6 +86,12 @@ const KIND_VERB_LOCKS: Record<
   },
   // ALTER PUBLICATION … SET takes ShareUpdateExclusive on the listed tables
   publication: { create: "none", alter: "shareUpdateExclusive", drop: "none" },
+  // every statement of the exclusion list is an ALTER PUBLICATION … SET
+  publicationExcept: {
+    create: "shareUpdateExclusive",
+    alter: "shareUpdateExclusive",
+    drop: "shareUpdateExclusive",
+  },
 };
 
 /** Kinds whose DDL never locks an existing user relation. */

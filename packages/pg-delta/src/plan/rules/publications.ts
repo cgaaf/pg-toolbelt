@@ -72,17 +72,32 @@ export const publicationRules: Record<string, KindRules> = {
     // DROP TABLE removes the table's exclusion row. A surviving publication
     // must restate the list after an excluded table is replaced.
     rebuildable: true,
+    // PostgreSQL holds an excluded table by OID
+    followsRenames: { tables: "table" },
     create: (fact, view) => [setAllObjects(fact, view)],
-    // The list is gone but the publication stays FOR ALL TABLES. ALL SEQUENCES
-    // is read from the source: a change to it replaces the publication, which
-    // folds this drop away.
-    drop: (fact, view) => {
+    // Removed: the list is gone but the publication stays FOR ALL TABLES.
+    // Rebuilt (the desired state still has it, and its create restates it
+    // later): keep excluding every table the plan does not drop or replace
+    // (one it leaves in place, or one outside the managed view), so none of
+    // them is published if the plan commits in between. ALL SEQUENCES is read
+    // from the source: a change to it replaces the publication, which folds
+    // this drop away.
+    drop: (fact, view, staysInPlace, desiredView) => {
       const publication = fact.parent as StableId;
       const source = view?.get(publication);
+      const kept =
+        desiredView?.get(fact.id) === undefined
+          ? []
+          : exceptTablesOfFact(fact).filter((t) => {
+              const table = exceptTableId(t);
+              return (
+                staysInPlace?.(table) === true || view?.get(table) === undefined
+              );
+            });
       return {
         sql: `ALTER PUBLICATION ${qid((publication as { name: string }).name)} SET ${allObjectsClause(
           source ?? { id: publication, payload: { allTables: true } },
-          [],
+          kept,
         )}`,
       };
     },
@@ -357,10 +372,14 @@ function setAllObjects(fact: Fact, view: FactView): ActionSpec {
  *  view (a schema the policy leaves alone) is named in the statement but is
  *  not the plan's to create, so it is not consumed. */
 function exceptTableIds(tables: ExceptTable[], view: FactView): StableId[] {
-  return tables
-    .map((t): StableId => ({ kind: "table", schema: t.schema, name: t.name }))
-    .filter((id) => view.get(id) !== undefined);
+  return tables.map(exceptTableId).filter((id) => view.get(id) !== undefined);
 }
+
+const exceptTableId = (t: ExceptTable): StableId => ({
+  kind: "table",
+  schema: t.schema,
+  name: t.name,
+});
 
 function subscriptionName(fact: Fact): string {
   return qid((fact.id as { name: string }).name);

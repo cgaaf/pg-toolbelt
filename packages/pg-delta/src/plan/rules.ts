@@ -169,12 +169,14 @@ export interface KindRules {
    *  rule can derive drop metadata from the view — e.g. DROP EXTENSION reading
    *  its reference-only members' `memberOfExtension` edges to flag data-loss.
    *  `staysInPlace` tells whether the plan keeps a fact as it is, neither
-   *  dropping nor replacing it.
+   *  dropping nor replacing it. `desiredView` is the plan target, so a rule
+   *  can tell a fact that is removed from one that is dropped to be rebuilt.
    *  Optional so existing single-arg drop rules stay type-compatible. */
   drop(
     fact: Fact,
     view?: FactView,
     staysInPlace?: (id: StableId) => boolean,
+    desiredView?: FactView,
   ): ActionSpec;
   /** Facts this kind's create AND drop statements wipe as a side effect
    *  although they are not its descendants — an object-level acl's `REVOKE

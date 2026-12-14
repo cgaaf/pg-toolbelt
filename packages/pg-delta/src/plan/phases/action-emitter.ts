@@ -438,7 +438,12 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
       const isRoot = encodeId(rootFact.id) === key;
       pushAction(
         "drop",
-        rulesForId(rootFact.id).drop(rootFact, source, staysInPlace),
+        rulesForId(rootFact.id).drop(
+          rootFact,
+          source,
+          staysInPlace,
+          projectedDesired,
+        ),
         {
           subject: rootFact.id,
           consumes:
@@ -758,7 +763,12 @@ export function emitActions(input: ActionEmitterInput): ActionEmitterOutput {
     if (replaceIds.has(key)) continue; // replace handles its own drop
     // pass the resolved SOURCE view so a drop rule can read the fact's context
     // (e.g. DROP EXTENSION derives data-loss from its members' edges).
-    const spec = rulesForId(fact.id).drop(fact, source, staysInPlace);
+    const spec = rulesForId(fact.id).drop(
+      fact,
+      source,
+      staysInPlace,
+      projectedDesired,
+    );
     const seen = new Set<string>([key]);
     const destroyList: StableId[] = [fact.id];
     // `destroysByRoot` is removed-only. A replaced attached child is not in
