@@ -123,7 +123,7 @@ export const publicationsFamily: CatalogFamily = {
 };
 
 export async function extractSubscriptions(ctx: ExtractContext): Promise<void> {
-  const { q, pushWithMeta, pushOwnerEdge, pgMajor: major } = ctx;
+  const { q, pushWithMeta, pushOwnerEdge, edges, pgMajor: major } = ctx;
   // substream is boolean on PG15 (on/off) and a "char" on PG16+ ('f'/'t'/'p',
   // 'p' = parallel). Normalise to the CREATE/ALTER keyword in SQL.
   const streamingExpr =
@@ -157,6 +157,15 @@ export async function extractSubscriptions(ctx: ExtractContext): Promise<void> {
     )[0]?.["ok"],
   );
   const conninfoExpr = conninfoReadable ? "s.subconninfo" : "NULL::text";
+  // PG19 `CREATE SUBSCRIPTION … SERVER srv`: the connection comes from a
+  // foreign server (`subserver`, 0 when unused; `subconninfo` is then NULL).
+  // PUBLIC can read `subserver`. Older servers get no extra column.
+  const serverCol =
+    major >= 19
+      ? `,
+           (SELECT fs.srvname FROM pg_foreign_server fs
+            WHERE fs.oid = s.subserver) AS server`
+      : "";
   // ── subscriptions (database-local rows only) ─────────────────────────
   for (const row of await q(`
     SELECT s.subname AS name, r.rolname AS owner, s.subenabled AS enabled,
@@ -169,13 +178,17 @@ export async function extractSubscriptions(ctx: ExtractContext): Promise<void> {
            ${twoPhaseExpr} AS two_phase,
            ${runAsOwnerExpr} AS run_as_owner,
            ${originExpr} AS origin,
-           obj_description(s.oid, 'pg_subscription') AS comment
+           obj_description(s.oid, 'pg_subscription') AS comment${serverCol}
     FROM pg_subscription s
     JOIN pg_roles r ON r.oid = s.subowner
     JOIN pg_database d ON d.oid = s.subdbid
     WHERE d.datname = current_database()
     ORDER BY s.subname`)) {
     const subId: StableId = { kind: "subscription", name: String(row["name"]) };
+    // set only for a server-based subscription, so a plain one keeps its
+    // payload (and hash) unchanged
+    const server =
+      row["server"] == null ? undefined : (row["server"] as string);
     pushWithMeta(
       {
         id: subId,
@@ -191,10 +204,15 @@ export async function extractSubscriptions(ctx: ExtractContext): Promise<void> {
           // this role lacks column privilege on subconninfo (conninfoExpr
           // above) — the real value is unrecoverable either way, so that also
           // falls back to the placeholder rather than the string "null".
+          // A server-based subscription has no conninfo at all (null), which
+          // is neither redacted nor unreadable.
           conninfo:
-            ctx.redactSecrets || row["conninfo"] == null
-              ? SUBSCRIPTION_CONNINFO_PLACEHOLDER
-              : (row["conninfo"] as string),
+            server !== undefined
+              ? null
+              : ctx.redactSecrets || row["conninfo"] == null
+                ? SUBSCRIPTION_CONNINFO_PLACEHOLDER
+                : (row["conninfo"] as string),
+          ...(server !== undefined ? { server } : {}),
           slotName:
             row["slot_name"] == null ? null : (row["slot_name"] as string),
           publications: (row["publications"] as string[]).map(String).sort(),
@@ -214,5 +232,15 @@ export async function extractSubscriptions(ctx: ExtractContext): Promise<void> {
       row,
     );
     pushOwnerEdge(subId, row["owner"]);
+    // pg_depend has subscription → server, but the generic resolver does not
+    // read pg_subscription: carry the edge here so the server is created
+    // first and dropped last.
+    if (server !== undefined) {
+      edges.push({
+        from: subId,
+        to: { kind: "server", name: server },
+        kind: "depends",
+      });
+    }
   }
 }

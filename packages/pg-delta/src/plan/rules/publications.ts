@@ -124,7 +124,8 @@ export const publicationRules: Record<string, KindRules> = {
         .map((pub) => qid(pub))
         .join(", ");
       const slot = p(fact, "slotName");
-      const conninfo = str(p(fact, "conninfo"));
+      // PG19: a server-based subscription has no conninfo to redact
+      const server = p(fact, "server");
       // A subscription rebuilt from a REDACTED extraction carries a placeholder
       // conninfo — its real host/credentials are unrecoverable. Emitting the
       // ENABLE follow-up would start a replication worker against that bogus
@@ -133,7 +134,9 @@ export const publicationRules: Record<string, KindRules> = {
       // tell the operator to set a real connection and enable it by hand. A
       // disabled subscription is unaffected (its create never emits ENABLE), and
       // unredacted creates are unchanged.
-      const redacted = conninfo === SUBSCRIPTION_CONNINFO_PLACEHOLDER;
+      const redacted =
+        server == null &&
+        p(fact, "conninfo") === SUBSCRIPTION_CONNINFO_PLACEHOLDER;
       const wantEnabled = Boolean(p(fact, "enabled"));
       const suppressEnable = redacted && wantEnabled;
       const withParts = [
@@ -145,14 +148,14 @@ export const publicationRules: Record<string, KindRules> = {
         // below never fire for it — only the WITH clause carries the options.
         ...subscriptionOptionParts(fact),
       ];
-      const note = suppressEnable
-        ? `-- pg-delta: subscription ${name} was exported with REDACTED connection info;\n` +
-          `-- its CONNECTION below is a placeholder. Set the real connection string and run\n` +
-          `-- ALTER SUBSCRIPTION ${name} ENABLE; manually before it will replicate.\n`
-        : "";
+      const note = suppressEnable ? redactedConninfoNote(name) : "";
+      const connection =
+        server == null
+          ? `CONNECTION ${lit(str(p(fact, "conninfo")))}`
+          : `SERVER ${qid(str(server))}`;
       const specs: ActionSpec[] = [
         {
-          sql: `${note}CREATE SUBSCRIPTION ${name} CONNECTION ${lit(conninfo)} PUBLICATION ${publications} WITH (${withParts.join(", ")})`,
+          sql: `${note}CREATE SUBSCRIPTION ${name} ${connection} PUBLICATION ${publications} WITH (${withParts.join(", ")})`,
         },
       ];
       if (wantEnabled && !suppressEnable) {
@@ -181,10 +184,58 @@ export const publicationRules: Record<string, KindRules> = {
           sql: `ALTER SUBSCRIPTION ${qid((fact.id as { name: string }).name)} SET PUBLICATION ${((to as string[] | null) ?? []).map((pub) => qid(pub)).join(", ")} WITH (refresh = false)`,
         }),
       },
+      // A connection-mode switch (PG19) changes both `conninfo` and `server`,
+      // and each direction is one ALTER: `… CONNECTION` (rendered here)
+      // clears subserver, `… SERVER` (rendered by `server`) clears
+      // subconninfo. So this renders nothing when moving to a server, and
+      // releases the server it moves away from so that runs before its DROP.
       conninfo: {
-        alter: (fact, _from, to) => ({
-          sql: `ALTER SUBSCRIPTION ${qid((fact.id as { name: string }).name)} CONNECTION ${lit(str(to))}`,
-        }),
+        alter: (fact, _from, to, _view, sourceView) => {
+          if (to == null) return [];
+          const name = subscriptionName(fact);
+          const oldServer = p(sourceView.get(fact.id) ?? fact, "server");
+          const specs: ActionSpec[] = [];
+          // switching from a server to a REDACTED conninfo: as on create,
+          // keep the subscription disabled rather than point a running worker
+          // at the placeholder host.
+          const redacted =
+            oldServer != null && to === SUBSCRIPTION_CONNINFO_PLACEHOLDER;
+          if (redacted && p(fact, "enabled")) {
+            specs.push({ sql: `ALTER SUBSCRIPTION ${name} DISABLE` });
+          }
+          specs.push({
+            sql: `${redacted ? redactedConninfoNote(name) : ""}ALTER SUBSCRIPTION ${name} CONNECTION ${lit(str(to))}`,
+            ...(oldServer == null
+              ? {}
+              : { releases: [{ kind: "server", name: str(oldServer) }] }),
+          });
+          return specs;
+        },
+      },
+      // PG19 `ALTER SUBSCRIPTION … SERVER srv` (also the server A → B move).
+      // It resolves the connection, so it needs the server and a user mapping
+      // for the owner or PUBLIC to exist first.
+      server: {
+        alter: (fact, from, to, view) => {
+          if (to == null) return [];
+          const server = str(to);
+          const owner = view
+            .outgoingEdges(fact.id)
+            .find((e) => e.kind === "owner")?.to as
+            | { name: string }
+            | undefined;
+          const mappings = [owner?.name, "PUBLIC"]
+            .filter((role): role is string => role !== undefined)
+            .map((role): StableId => ({ kind: "userMapping", server, role }))
+            .filter((id) => view.get(id) !== undefined);
+          return {
+            sql: `ALTER SUBSCRIPTION ${subscriptionName(fact)} SERVER ${qid(server)}`,
+            consumes: [{ kind: "server", name: server }, ...mappings],
+            ...(from == null
+              ? {}
+              : { releases: [{ kind: "server", name: str(from) }] }),
+          };
+        },
       },
       slotName: {
         alter: (fact, _from, to) => ({
@@ -261,6 +312,15 @@ function subscriptionOptionParts(fact: Fact): string[] {
   bool("twoPhase", "two_phase");
   text("origin", "origin");
   return parts;
+}
+
+/** Operator note prepended to a statement that sets a REDACTED conninfo. */
+function redactedConninfoNote(name: string): string {
+  return (
+    `-- pg-delta: subscription ${name} was exported with REDACTED connection info;\n` +
+    `-- its CONNECTION below is a placeholder. Set the real connection string and run\n` +
+    `-- ALTER SUBSCRIPTION ${name} ENABLE; manually before it will replicate.\n`
+  );
 }
 
 function subscriptionName(fact: Fact): string {

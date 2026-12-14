@@ -15,11 +15,18 @@ export async function extractForeign(ctx: ExtractContext): Promise<void> {
   // Redact sensitive option values unless the caller explicitly opted out.
   const opts = (raw: string[]): string[] =>
     ctx.redactSecrets ? redactOptionStrings(raw) : raw;
+  // PG19 `CREATE FOREIGN DATA WRAPPER … CONNECTION fn` (fdwconnection, 0 when
+  // unset). Older servers get no extra column.
+  const connectionCol =
+    ctx.pgMajor >= 19
+      ? `
+           CASE WHEN f.fdwconnection <> 0 THEN f.fdwconnection::regproc::text END AS connection,`
+      : "";
   // ── foreign data wrappers / servers / user mappings / foreign tables ─
   for (const row of await q(`
     SELECT f.fdwname AS name, r.rolname AS owner,
            CASE WHEN f.fdwhandler <> 0 THEN f.fdwhandler::regproc::text END AS handler,
-           CASE WHEN f.fdwvalidator <> 0 THEN f.fdwvalidator::regproc::text END AS validator,
+           CASE WHEN f.fdwvalidator <> 0 THEN f.fdwvalidator::regproc::text END AS validator,${connectionCol}
            COALESCE(ARRAY(SELECT opt FROM unnest(f.fdwoptions) opt ORDER BY opt), '{}')::text[] AS options,
            obj_description(f.oid, 'pg_foreign_data_wrapper') AS comment,
            ${aclJson("f.fdwacl", "F", "f.fdwowner")} AS acl
@@ -35,6 +42,10 @@ export async function extractForeign(ctx: ExtractContext): Promise<void> {
           handler: row["handler"] == null ? null : (row["handler"] as string),
           validator:
             row["validator"] == null ? null : (row["validator"] as string),
+          // absent when unset, so wrappers without one keep their payload
+          ...(row["connection"] != null
+            ? { connection: row["connection"] as string }
+            : {}),
           options: opts((row["options"] as string[]).map(String)),
         },
       },
