@@ -52,6 +52,38 @@ describe("formatting preserves clauses after a quoted object name", () => {
     expect(result).toContain(`PUBLICATION "pub"`);
   });
 
+  test("subscription keeps a PG19 SERVER clause", () => {
+    const sql =
+      `CREATE SUBSCRIPTION "sub" SERVER "my srv" PUBLICATION "pub" ` +
+      `WITH (connect = false)`;
+    const [result] = formatSqlStatements([sql]);
+    expect(result).toContain(`SERVER "my srv"`);
+    expect(result).toContain(`PUBLICATION "pub"`);
+  });
+
+  test("ALTER SUBSCRIPTION keeps its SERVER target", () => {
+    const [result] = formatSqlStatements([
+      `ALTER SUBSCRIPTION "s" SERVER "srv"`,
+    ]);
+    expect(result).toContain(`SERVER "srv"`);
+  });
+
+  test("foreign-data wrapper keeps a PG19 CONNECTION clause", () => {
+    for (const sql of [
+      `CREATE FOREIGN DATA WRAPPER "w" CONNECTION app.fdw_conn OPTIONS ("debug" 'true')`,
+      `CREATE FOREIGN DATA WRAPPER "w" HANDLER app.h CONNECTION app.fdw_conn OPTIONS ("debug" 'true')`,
+      `CREATE FOREIGN DATA WRAPPER "w" CONNECTION app.fdw_conn`,
+    ]) {
+      const [result] = formatSqlStatements([sql]);
+      expect(result).toContain("CONNECTION app.fdw_conn");
+      if (sql.includes("OPTIONS")) expect(result).toContain("debug");
+    }
+    const [noConn] = formatSqlStatements([
+      `ALTER FOREIGN DATA WRAPPER "w" NO CONNECTION`,
+    ]);
+    expect(noConn).toContain("NO CONNECTION");
+  });
+
   test("foreign-data wrapper keeps its HANDLER/OPTIONS clauses", () => {
     const sql = `CREATE FOREIGN DATA WRAPPER "w" OPTIONS (debug 'true')`;
     const [result] = formatSqlStatements([sql]);

@@ -104,3 +104,307 @@ describe("subscription two_phase change is not a destructive replace", () => {
     ).toThrow(/two_phase requires PostgreSQL 18/);
   });
 });
+
+// ── PG19: CREATE / ALTER SUBSCRIPTION … SERVER (pg_subscription.subserver) ──
+// A server-based subscription carries `server` (absent otherwise) and a null
+// conninfo, plus a `depends` edge to the server (pg_depend has it; the generic
+// resolver does not read pg_subscription, so extraction pushes it).
+const fdwId: StableId = { kind: "fdw", name: "w" };
+const serverId = (name: string): StableId => ({ kind: "server", name });
+const fdwFact: Fact = {
+  id: fdwId,
+  payload: { handler: null, validator: null, options: [] },
+};
+const serverFact = (name: string, overrides: Record<string, unknown> = {}) =>
+  ({
+    id: serverId(name),
+    parent: fdwId,
+    payload: { fdw: "w", type: null, version: null, options: [], ...overrides },
+  }) satisfies Fact;
+const serverSub = (server: string, overrides: Record<string, unknown> = {}) =>
+  subFact({ _serverMajor: 19, conninfo: null, server, ...overrides });
+const usesServer = (server: string) => ({
+  from: subId,
+  to: serverId(server),
+  kind: "depends" as const,
+});
+const planSql = (
+  from: { facts: Fact[]; edges?: ReturnType<typeof usesServer>[] },
+  to: { facts: Fact[]; edges?: ReturnType<typeof usesServer>[] },
+): string[] =>
+  plan(
+    buildFactBase(from.facts, from.edges ?? []),
+    buildFactBase(to.facts, to.edges ?? []),
+  ).actions.map((a) => a.sql);
+const subStatements = (sqls: string[]): string[] =>
+  sqls.filter((s) => /SUBSCRIPTION "s"/.test(s));
+
+describe("server-based subscription (PG19)", () => {
+  test("create renders SERVER, no placeholder note, and runs after CREATE SERVER", () => {
+    const sqls = planSql(
+      { facts: [fdwFact] },
+      {
+        facts: [fdwFact, serverFact("srv"), serverSub("srv")],
+        edges: [usesServer("srv")],
+      },
+    );
+    const create = sqls.find((s) => s.includes(`CREATE SUBSCRIPTION "s"`));
+    expect(create).toBe(
+      `CREATE SUBSCRIPTION "s" SERVER "srv" PUBLICATION "p" WITH (connect = false, enabled = false, slot_name = NONE, binary = false, streaming = 'off', synchronous_commit = 'off', disable_on_error = false, run_as_owner = false, two_phase = false, origin = 'any')`,
+    );
+    // enabled + server-based: not redacted, so the ENABLE follow-up stays
+    expect(sqls).toContain(`ALTER SUBSCRIPTION "s" ENABLE`);
+    const createServer = sqls.findIndex((s) => s.startsWith("CREATE SERVER"));
+    expect(createServer).toBeGreaterThanOrEqual(0);
+    expect(createServer).toBeLessThan(sqls.indexOf(create!));
+  });
+
+  test("CONNECTION → SERVER is one ALTER … SERVER, after the server's create", () => {
+    const sqls = planSql(
+      { facts: [fdwFact, subFact({ _serverMajor: 19, enabled: false })] },
+      {
+        facts: [
+          fdwFact,
+          serverFact("srv"),
+          serverSub("srv", { enabled: false }),
+        ],
+        edges: [usesServer("srv")],
+      },
+    );
+    expect(subStatements(sqls)).toEqual([
+      `ALTER SUBSCRIPTION "s" SERVER "srv"`,
+    ]);
+    expect(sqls.findIndex((s) => s.startsWith("CREATE SERVER"))).toBeLessThan(
+      sqls.indexOf(`ALTER SUBSCRIPTION "s" SERVER "srv"`),
+    );
+  });
+
+  test("ALTER … SERVER runs after a same-plan user mapping it needs", () => {
+    const mapping: Fact = {
+      id: { kind: "userMapping", server: "srv", role: "PUBLIC" },
+      parent: serverId("srv"),
+      payload: { options: [] },
+    };
+    const sqls = planSql(
+      {
+        facts: [
+          fdwFact,
+          serverFact("srv"),
+          subFact({ _serverMajor: 19, enabled: false }),
+        ],
+      },
+      {
+        facts: [
+          fdwFact,
+          serverFact("srv"),
+          mapping,
+          serverSub("srv", { enabled: false }),
+        ],
+        edges: [usesServer("srv")],
+      },
+    );
+    const createMapping = sqls.findIndex((s) =>
+      s.startsWith("CREATE USER MAPPING"),
+    );
+    expect(createMapping).toBeGreaterThanOrEqual(0);
+    expect(createMapping).toBeLessThan(
+      sqls.indexOf(`ALTER SUBSCRIPTION "s" SERVER "srv"`),
+    );
+  });
+
+  test("SERVER → CONNECTION is one ALTER … CONNECTION, before DROP SERVER", () => {
+    const conninfo = "host=localhost dbname=postgres";
+    const sqls = planSql(
+      {
+        facts: [
+          fdwFact,
+          serverFact("srv"),
+          serverSub("srv", { enabled: false }),
+        ],
+        edges: [usesServer("srv")],
+      },
+      {
+        facts: [
+          fdwFact,
+          subFact({ _serverMajor: 19, enabled: false, conninfo }),
+        ],
+      },
+    );
+    expect(subStatements(sqls)).toEqual([
+      `ALTER SUBSCRIPTION "s" CONNECTION '${conninfo}'`,
+    ]);
+    expect(
+      sqls.indexOf(`ALTER SUBSCRIPTION "s" CONNECTION '${conninfo}'`),
+    ).toBeLessThan(sqls.findIndex((s) => s.startsWith("DROP SERVER")));
+  });
+
+  test("server A → B is one ALTER … SERVER, between CREATE SERVER b and DROP SERVER a", () => {
+    const sqls = planSql(
+      {
+        facts: [fdwFact, serverFact("a"), serverSub("a", { enabled: false })],
+        edges: [usesServer("a")],
+      },
+      {
+        facts: [fdwFact, serverFact("b"), serverSub("b", { enabled: false })],
+        edges: [usesServer("b")],
+      },
+    );
+    expect(subStatements(sqls)).toEqual([`ALTER SUBSCRIPTION "s" SERVER "b"`]);
+    const alter = sqls.indexOf(`ALTER SUBSCRIPTION "s" SERVER "b"`);
+    expect(
+      sqls.indexOf(`CREATE SERVER "b" FOREIGN DATA WRAPPER "w"`),
+    ).toBeLessThan(alter);
+    expect(alter).toBeLessThan(sqls.indexOf(`DROP SERVER "a"`));
+  });
+
+  test("a wrapper gaining CONNECTION in the same plan is altered first", () => {
+    // 19 refuses a SERVER subscription on a wrapper without a connection
+    // function, so ALTER FOREIGN DATA WRAPPER … CONNECTION must come first.
+    const withConn: Fact = {
+      ...fdwFact,
+      payload: { ...fdwFact.payload, connection: "app.fdw_conn" },
+    };
+    for (const from of [
+      { facts: [fdwFact, serverFact("srv")] },
+      {
+        facts: [
+          fdwFact,
+          serverFact("srv"),
+          subFact({ _serverMajor: 19, enabled: false }),
+        ],
+      },
+    ]) {
+      const sqls = planSql(from, {
+        facts: [
+          withConn,
+          serverFact("srv"),
+          serverSub("srv", { enabled: false }),
+        ],
+        edges: [usesServer("srv")],
+      });
+      const fdwAlter = sqls.indexOf(
+        `ALTER FOREIGN DATA WRAPPER "w" CONNECTION app.fdw_conn`,
+      );
+      expect(fdwAlter).toBeGreaterThanOrEqual(0);
+      expect(fdwAlter).toBeLessThan(
+        sqls.findIndex((s) =>
+          /SUBSCRIPTION "s" (SERVER|.*SERVER "srv")/.test(s),
+        ),
+      );
+    }
+  });
+
+  test("dropping a subscription and its server drops the subscription first", () => {
+    const sqls = planSql(
+      {
+        facts: [
+          fdwFact,
+          serverFact("srv"),
+          serverSub("srv", { enabled: false }),
+        ],
+        edges: [usesServer("srv")],
+      },
+      { facts: [fdwFact] },
+    );
+    const dropSub = sqls.indexOf(`DROP SUBSCRIPTION "s"`);
+    expect(dropSub).toBeGreaterThanOrEqual(0);
+    expect(dropSub).toBeLessThan(sqls.indexOf(`DROP SERVER "srv"`));
+  });
+
+  test("replacing a server a subscription keeps using fails at plan time", () => {
+    // changing a server's FDW replaces it (DROP SERVER + CREATE SERVER), which
+    // PostgreSQL refuses while a subscription depends on the server, and a
+    // subscription cannot be rebuilt without dropping the publisher's slot.
+    const otherFdw: Fact = { ...fdwFact, id: { kind: "fdw", name: "w2" } };
+    expect(() =>
+      planSql(
+        {
+          facts: [
+            fdwFact,
+            otherFdw,
+            serverFact("srv"),
+            serverSub("srv", { enabled: false }),
+          ],
+          edges: [usesServer("srv")],
+        },
+        {
+          facts: [
+            fdwFact,
+            otherFdw,
+            { ...serverFact("srv", { fdw: "w2" }), parent: otherFdw.id },
+            serverSub("srv", { enabled: false }),
+          ],
+          edges: [usesServer("srv")],
+        },
+      ),
+    ).toThrow(/subscription "s" uses server "srv"/);
+    // unsetting VERSION has no ALTER SERVER form either (replaceWhen)
+    const kept = serverSub("srv", { enabled: false });
+    expect(() =>
+      planSql(
+        {
+          facts: [fdwFact, serverFact("srv", { version: "1" }), kept],
+          edges: [usesServer("srv")],
+        },
+        {
+          facts: [fdwFact, serverFact("srv"), kept],
+          edges: [usesServer("srv")],
+        },
+      ),
+    ).toThrow(/subscription "s" uses server "srv"/);
+    // a subscription that moves off the server in the same plan does not block
+    const sqls = planSql(
+      {
+        facts: [
+          fdwFact,
+          serverFact("a", { version: "1" }),
+          serverSub("a", { enabled: false }),
+        ],
+        edges: [usesServer("a")],
+      },
+      {
+        facts: [
+          fdwFact,
+          serverFact("a"),
+          serverFact("b"),
+          serverSub("b", { enabled: false }),
+        ],
+        edges: [usesServer("b")],
+      },
+    );
+    expect(sqls.indexOf(`ALTER SUBSCRIPTION "s" SERVER "b"`)).toBeLessThan(
+      sqls.indexOf(`DROP SERVER "a"`),
+    );
+  });
+
+  test("a redacted SERVER → CONNECTION switch keeps the subscription disabled with a note", () => {
+    const sqls = planSql(
+      {
+        facts: [
+          fdwFact,
+          serverFact("srv"),
+          serverSub("srv", { enabled: true }),
+        ],
+        edges: [usesServer("srv")],
+      },
+      {
+        facts: [
+          fdwFact,
+          serverFact("srv"),
+          subFact({
+            _serverMajor: 19,
+            enabled: true,
+            conninfo: SUBSCRIPTION_CONNINFO_PLACEHOLDER,
+          }),
+        ],
+      },
+    );
+    const subs = subStatements(sqls);
+    expect(subs[0]).toBe(`ALTER SUBSCRIPTION "s" DISABLE`);
+    expect(subs[1]).toMatch(/redacted/i);
+    expect(subs[1]).toContain(
+      `ALTER SUBSCRIPTION "s" CONNECTION '${SUBSCRIPTION_CONNINFO_PLACEHOLDER}'`,
+    );
+    expect(subs).toHaveLength(2);
+  });
+});
