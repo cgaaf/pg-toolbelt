@@ -118,7 +118,9 @@ export const routinesFamily: CatalogFamily = {
 };
 
 // ── aggregates (CREATE AGGREGATE is reconstructed from pg_aggregate) ─
-const AGGREGATES_SQL = `
+// `SUPPORT = fn` on an aggregate is PostgreSQL 19+. Older servers get no extra
+// column, so their rows are unchanged.
+const aggregatesSql = (major: number): string => `
     SELECT n.nspname AS schema, p.proname AS name, r.rolname AS owner,
            ARRAY(SELECT format_type(t.t, NULL)
                  FROM unnest(p.proargtypes) WITH ORDINALITY AS t(t, ord)
@@ -147,7 +149,12 @@ const AGGREGATES_SQL = `
              FROM pg_operator o
              JOIN pg_namespace opn ON opn.oid = o.oprnamespace
              WHERE o.oid = a.aggsortop) END AS sortop,
-           p.proparallel AS parallel,
+           p.proparallel AS parallel,${
+             major >= 19
+               ? `
+           CASE WHEN p.prosupport <> 0 THEN p.prosupport::regproc::text END AS support,`
+               : ``
+           }
            obj_description(p.oid, 'pg_proc') AS comment,
            ${aclJsonMemberAware("p.proacl", "f", "p.proowner", "pg_proc", "p.oid")} AS acl,
            ${memberExtensionExpr("pg_proc", "p.oid")} AS ext_member_of
@@ -160,7 +167,7 @@ const AGGREGATES_SQL = `
 
 export const aggregatesFamily: CatalogFamily = {
   name: "aggregates",
-  statements: () => [AGGREGATES_SQL],
+  statements: (version) => [aggregatesSql(version.pgMajor)],
   apply: (ctx, rowSets) => {
     const { pushWithMeta, pushMemberEdge, pushOwnerEdge } = ctx;
     for (const row of rowSets[0]!) {
@@ -209,6 +216,10 @@ export const aggregatesFamily: CatalogFamily = {
               row["minitcond"] == null ? null : (row["minitcond"] as string),
             sortop: row["sortop"] == null ? null : (row["sortop"] as string),
             parallel: String(row["parallel"]),
+            // absent unless set, so an aggregate without one hashes as before
+            ...(row["support"] == null
+              ? {}
+              : { support: row["support"] as string }),
           },
         },
         row,

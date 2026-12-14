@@ -124,6 +124,7 @@ export const routineRules: Record<string, KindRules> = {
       if (minitcond != null) parts.push(`MINITCOND = ${lit(str(minitcond))}`);
       const sortop = p(fact, "sortop");
       if (sortop != null) parts.push(`SORTOP = ${str(sortop)}`);
+      fn("support", "SUPPORT"); // PG19
       const parallel = PARALLEL[str(p(fact, "parallel") ?? "u")];
       if (parallel != null) parts.push(`PARALLEL = ${parallel}`);
       if (str(p(fact, "aggKind")) === "h") parts.push("HYPOTHETICAL");
@@ -165,6 +166,7 @@ export const routineRules: Record<string, KindRules> = {
       mfinalfuncModify: "replace",
       sspace: "replace",
       sortop: "replace",
+      support: "replace",
       parallel: "replace",
     },
   },
