@@ -222,6 +222,8 @@ describe("parseId round-trips", () => {
       table: 't"q',
     },
     { kind: "publicationSchema", publication: "pub", schema: "analytics" },
+    { kind: "publicationExcept", publication: "pub" },
+    { kind: "publicationExcept", publication: "weird p.b" },
     {
       kind: "defaultPrivilege",
       role: "owner",
@@ -359,6 +361,7 @@ describe("encodeIdMemo (internal)", () => {
       { kind: "typeAttribute", schema: "s", type: "addr", name: "city" },
       { kind: "publicationRel", publication: "p", schema: "s", table: "t" },
       { kind: "publicationSchema", publication: "p", schema: "s" },
+      { kind: "publicationExcept", publication: "p" },
       { kind: "userMapping", server: "srv", role: "r" },
       { kind: "comment", target: { kind: "schema", name: "s" } },
       {

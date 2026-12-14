@@ -34,6 +34,8 @@ function namesOf(id: StableId): string[] {
       return [id.publication, id.table];
     case "publicationSchema":
       return [id.publication, id.schema];
+    case "publicationExcept":
+      return [id.publication];
     case "defaultPrivilege":
       return [id.grantee];
     case "extensionIntent":

@@ -330,6 +330,7 @@ describe("role-name-bearing kind registry", () => {
     "typeAttribute",
     "publicationRel",
     "publicationSchema",
+    "publicationExcept",
     "extensionIntent",
   ]);
 

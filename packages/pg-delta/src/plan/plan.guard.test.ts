@@ -31,7 +31,7 @@ function isPlannerBodyModuleFilename(name: string): boolean {
 // Every production module outside plan/rules/** has an entry, including files
 // with zero FactKind literal occurrences. Keep this table sorted by path.
 const KIND_LITERAL_BASELINE: Readonly<Record<string, number>> = {
-  "artifact.ts": 73,
+  "artifact.ts": 76,
   // Created lock-holding kinds that occupy a lock-table slot until COMMIT,
   // plus the toast-pair kinds counted at 3 slots. Used by splitPlan packing,
   // not per-object planning knowledge.

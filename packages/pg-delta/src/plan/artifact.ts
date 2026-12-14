@@ -158,6 +158,10 @@ function assertStableId(
       exactKeys(value, ["kind", "publication", "schema"], [], path);
       strings("publication", "schema");
       return;
+    case "publicationExcept":
+      exactKeys(value, ["kind", "publication"], [], path);
+      strings("publication");
+      return;
     case "comment":
       exactKeys(value, ["kind", "target"], [], path);
       assertStableId(value["target"], `${path}.target`);

@@ -282,6 +282,7 @@ const CATEGORY_OF_KIND: Record<string, Category> = {
   // reference-only (an assumed platform publication, e.g. supabase_realtime)
   publicationRel: "publications",
   publicationSchema: "publications",
+  publicationExcept: "publications",
   subscription: "subscriptions",
   eventTrigger: "event_triggers",
   extension: "extensions",
@@ -385,6 +386,7 @@ const CLUSTER_FILES: Record<string, string> = {
   publication: "publications.sql",
   publicationRel: "publications.sql",
   publicationSchema: "publications.sql",
+  publicationExcept: "publications.sql",
   subscription: "subscriptions.sql",
   eventTrigger: "event_triggers.sql",
 };

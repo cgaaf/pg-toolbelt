@@ -130,6 +130,10 @@ export type StableId =
       table: string;
     }
   | { kind: "publicationSchema"; publication: string; schema: string }
+  /** The exclusion list of a `FOR ALL TABLES EXCEPT (…)` publication (PG19+):
+   *  one fact per publication, because PostgreSQL only restates the list as
+   *  a whole (`ALTER PUBLICATION … SET ALL TABLES EXCEPT (…)`). */
+  | { kind: "publicationExcept"; publication: string }
   | { kind: "comment"; target: StableId }
   /** `column` is set for a COLUMN-level grant (`pg_attribute.attacl`,
    *  e.g. `GRANT SELECT (col) ON t TO r`): `target` stays the owning relation
@@ -176,6 +180,7 @@ export const ALL_FACT_KINDS = [
   "typeAttribute",
   "publicationRel",
   "publicationSchema",
+  "publicationExcept",
   "comment",
   "acl",
   "securityLabel",
@@ -226,6 +231,8 @@ export function encodeId(id: StableId): string {
       return `publicationRel:${seg(id.publication)}.${seg(id.schema)}.${seg(id.table)}`;
     case "publicationSchema":
       return `publicationSchema:${seg(id.publication)}.${seg(id.schema)}`;
+    case "publicationExcept":
+      return `publicationExcept:${seg(id.publication)}`;
     case "comment":
       return `comment:(${encodeId(id.target)})`;
     case "acl":
@@ -455,6 +462,8 @@ function parseAt(c: Cursor): StableId {
       const schema = c.readSegment();
       return { kind, publication, schema };
     }
+    case "publicationExcept":
+      return { kind, publication: c.readSegment() };
     case "comment": {
       c.expect("(");
       const target = parseAt(c);

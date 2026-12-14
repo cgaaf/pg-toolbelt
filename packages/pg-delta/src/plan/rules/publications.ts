@@ -14,9 +14,10 @@ export const publicationRules: Record<string, KindRules> = {
       const name = qid((fact.id as { name: string }).name);
       const objects = publicationObjects(fact, view);
       let sql = `CREATE PUBLICATION ${name}`;
-      // FOR ALL TABLES has no member facts; otherwise inline the member
-      // facts (delta-set) so their standalone ADD actions are skipped
-      if (p(fact, "allTables")) sql += ` FOR ALL TABLES`;
+      // FOR ALL TABLES / ALL SEQUENCES has no member facts; otherwise inline
+      // the member facts (delta-set) so their standalone ADD actions are skipped
+      const allObjects = allObjectsClause(fact, exceptTablesOf(fact, view));
+      if (allObjects !== "") sql += ` FOR ${allObjects}`;
       else if (objects.clauses.length > 0)
         sql += ` FOR ${objects.clauses.join(", ")}`;
       const withParts = [
@@ -54,6 +55,39 @@ export const publicationRules: Record<string, KindRules> = {
         }),
       },
       allTables: "replace",
+      // PG19. SET ALL TABLES / ALL SEQUENCES could flip this in place between
+      // the FOR ALL forms, but not to or from a FOR TABLE publication, so it
+      // replaces as allTables does.
+      allSequences: "replace",
+    },
+  },
+
+  // The exclusion list of a FOR ALL TABLES EXCEPT (…) publication (PG19+), one
+  // fact per publication. PostgreSQL has no per-table form for it: ADD / DROP
+  // TABLE is rejected on a FOR ALL TABLES publication, and SET restates the
+  // whole FOR ALL specification — a bare SET ALL TABLES also clears ALL
+  // SEQUENCES. So every statement here renders the complete specification.
+  publicationExcept: {
+    weight: 18,
+    // DROP TABLE removes the table's exclusion row. A surviving publication
+    // must restate the list after an excluded table is replaced.
+    rebuildable: true,
+    create: (fact, view) => [setAllObjects(fact, view)],
+    // The list is gone but the publication stays FOR ALL TABLES. ALL SEQUENCES
+    // is read from the source: a change to it replaces the publication, which
+    // folds this drop away.
+    drop: (fact, view) => {
+      const publication = fact.parent as StableId;
+      const source = view?.get(publication);
+      return {
+        sql: `ALTER PUBLICATION ${qid((publication as { name: string }).name)} SET ${allObjectsClause(
+          source ?? { id: publication, payload: { allTables: true } },
+          [],
+        )}`,
+      };
+    },
+    attributes: {
+      tables: { alter: (fact, _from, _to, view) => setAllObjects(fact, view) },
     },
   },
 
@@ -263,6 +297,71 @@ function subscriptionOptionParts(fact: Fact): string[] {
   return parts;
 }
 
+interface ExceptTable {
+  schema: string;
+  name: string;
+}
+
+function exceptTablesOfFact(fact: Fact | undefined): ExceptTable[] {
+  return ((fact?.payload["tables"] as ExceptTable[] | undefined) ?? []).map(
+    (t) => ({ schema: String(t.schema), name: String(t.name) }),
+  );
+}
+
+/** The tables a publication excludes: its `publicationExcept` child's list. */
+function exceptTablesOf(publication: Fact, view: FactView): ExceptTable[] {
+  return exceptTablesOfFact(
+    view
+      .childrenOf(publication.id)
+      .find((child) => child.id.kind === "publicationExcept"),
+  );
+}
+
+/** The `ALL TABLES [EXCEPT (TABLE …)] [, ALL SEQUENCES]` list of a
+ *  publication, shared by `CREATE PUBLICATION … FOR` and `ALTER PUBLICATION …
+ *  SET`; empty for a publication that is neither. Each excluded table is
+ *  `ONLY`: the catalog holds one row per excluded relation (a bare parent
+ *  name expands to its inheritance children when the statement runs), so
+ *  `ONLY` reproduces exactly those rows. */
+function allObjectsClause(publication: Fact, except: ExceptTable[]): string {
+  const parts: string[] = [];
+  if (p(publication, "allTables")) {
+    parts.push(
+      except.length > 0
+        ? `ALL TABLES EXCEPT (TABLE ${except
+            .map((t) => `ONLY ${rel(t.schema, t.name)}`)
+            .join(", ")})`
+        : "ALL TABLES",
+    );
+  }
+  if (p(publication, "allSequences")) parts.push("ALL SEQUENCES");
+  return parts.join(", ");
+}
+
+/** `ALTER PUBLICATION … SET` with the complete desired FOR ALL specification,
+ *  for a `publicationExcept` fact that is new, changed or rebuilt. */
+function setAllObjects(fact: Fact, view: FactView): ActionSpec {
+  const publicationId = fact.parent as StableId;
+  const publication = view.get(publicationId) ?? {
+    id: publicationId,
+    payload: { allTables: true },
+  };
+  const tables = exceptTablesOfFact(fact);
+  return {
+    sql: `ALTER PUBLICATION ${qid((publicationId as { name: string }).name)} SET ${allObjectsClause(publication, tables)}`,
+    consumes: exceptTableIds(tables, view),
+  };
+}
+
+/** The excluded tables this plan can order against. One outside the managed
+ *  view (a schema the policy leaves alone) is named in the statement but is
+ *  not the plan's to create, so it is not consumed. */
+function exceptTableIds(tables: ExceptTable[], view: FactView): StableId[] {
+  return tables
+    .map((t): StableId => ({ kind: "table", schema: t.schema, name: t.name }))
+    .filter((id) => view.get(id) !== undefined);
+}
+
 function subscriptionName(fact: Fact): string {
   return qid((fact.id as { name: string }).name);
 }
@@ -331,6 +430,10 @@ function publicationObjects(
       const cid = child.id as { schema: string };
       schemaMembers.push(qid(cid.schema));
       consumes.push({ kind: "schema", name: cid.schema });
+      produced.push(child.id);
+    } else if (child.id.kind === "publicationExcept") {
+      // rendered by allObjectsClause, not as a member clause
+      consumes.push(...exceptTableIds(exceptTablesOfFact(child), view));
       produced.push(child.id);
     }
   }

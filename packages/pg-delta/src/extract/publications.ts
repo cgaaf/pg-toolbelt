@@ -28,10 +28,27 @@ function publicationsSql(major: number): string {
             JOIN pg_namespace pn2 ON pn2.oid = pns.pnnspid
             WHERE pns.pnpubid = p.oid)`
       : `NULL::text[]`;
+  // PostgreSQL 19 adds FOR ALL SEQUENCES (puballsequences) and FOR ALL TABLES
+  // EXCEPT (TABLE …). An excluded table is a pg_publication_rel row with
+  // prexcept set: it must stay out of `tables`, or the exclusion reads as a
+  // membership. Older servers get no extra column at all, so their rows (and
+  // the bytes on the wire) are unchanged.
+  const notExcluded = major >= 19 ? `AND NOT pr.prexcept` : ``;
+  const allObjectsColumns =
+    major >= 19
+      ? `p.puballsequences AS all_sequences,
+           (SELECT json_agg(json_build_object('schema', pn.nspname, 'name', pc.relname)
+                            ORDER BY pn.nspname, pc.relname)
+            FROM pg_publication_rel pr
+            JOIN pg_class pc ON pc.oid = pr.prrelid
+            JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+            WHERE pr.prpubid = p.oid AND pr.prexcept) AS except_tables,`
+      : ``;
   return `
     SELECT p.pubname AS name, r.rolname AS owner,
            p.puballtables AS all_tables, p.pubviaroot AS via_root,
            p.pubinsert, p.pubupdate, p.pubdelete, p.pubtruncate,
+           ${allObjectsColumns}
            (SELECT json_agg(json_build_object(
               'schema', pn.nspname, 'name', pc.relname,
               'columns', ${columnsExpr},
@@ -40,7 +57,7 @@ function publicationsSql(major: number): string {
             FROM pg_publication_rel pr
             JOIN pg_class pc ON pc.oid = pr.prrelid
             JOIN pg_namespace pn ON pn.oid = pc.relnamespace
-            WHERE pr.prpubid = p.oid) AS tables,
+            WHERE pr.prpubid = p.oid ${notExcluded}) AS tables,
            ${schemasExpr} AS schemas,
            obj_description(p.oid, 'pg_publication') AS comment
     FROM pg_publication p
@@ -67,6 +84,8 @@ export const publicationsFamily: CatalogFamily = {
           id: pubId,
           payload: {
             allTables: Boolean(row["all_tables"]),
+            // absent unless set, so a publication without it hashes as before
+            ...(row["all_sequences"] ? { allSequences: true } : {}),
             viaRoot: Boolean(row["via_root"]),
             publish,
           },
@@ -74,6 +93,39 @@ export const publicationsFamily: CatalogFamily = {
         row,
       );
       pushOwnerEdge(pubId, row["owner"]);
+      // The exclusion list is ONE fact per publication, not one per table:
+      // PostgreSQL rejects ADD / DROP TABLE on a FOR ALL TABLES publication and
+      // only restates the list as a whole (SET ALL TABLES EXCEPT (…)). The
+      // fact has no schema of its own, so a schema filter cannot strip an
+      // exclusion and leave the table published.
+      const exceptTables =
+        (row["except_tables"] as { schema: string; name: string }[] | null) ??
+        [];
+      if (exceptTables.length > 0) {
+        const exceptId: StableId = {
+          kind: "publicationExcept",
+          publication: pubName,
+        };
+        facts.push({
+          id: exceptId,
+          parent: pubId,
+          payload: {
+            tables: exceptTables.map((t) => ({
+              schema: String(t.schema),
+              name: String(t.name),
+            })),
+          },
+        });
+        // DROP TABLE removes the table's exclusion row with it, so the list
+        // has to be restated after an excluded table is replaced.
+        for (const t of exceptTables) {
+          edges.push({
+            from: exceptId,
+            to: { kind: "table", schema: t.schema, name: t.name },
+            kind: "depends",
+          });
+        }
+      }
       // each published table / schema is its own fact (granularity is one):
       // members are managed with ALTER PUBLICATION ADD/DROP, and a column-list
       // or WHERE change diffs at table grain instead of churning the whole
