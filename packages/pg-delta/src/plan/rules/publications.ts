@@ -175,9 +175,13 @@ export const publicationRules: Record<string, KindRules> = {
       `ALTER SUBSCRIPTION ${qid((fact.id as { name: string }).name)}`,
     attributes: {
       enabled: {
-        alter: (fact, _from, to) => ({
-          sql: `ALTER SUBSCRIPTION ${qid((fact.id as { name: string }).name)} ${to ? "ENABLE" : "DISABLE"}`,
-        }),
+        alter: (fact, _from, to, _view, sourceView) =>
+          // `conninfo` leaves the subscription disabled
+          movesToRedactedConninfo(fact, sourceView)
+            ? []
+            : {
+                sql: `ALTER SUBSCRIPTION ${qid((fact.id as { name: string }).name)} ${to ? "ENABLE" : "DISABLE"}`,
+              },
       },
       publications: {
         alter: (fact, _from, to) => ({
@@ -193,14 +197,15 @@ export const publicationRules: Record<string, KindRules> = {
         alter: (fact, _from, to, _view, sourceView) => {
           if (to == null) return [];
           const name = subscriptionName(fact);
-          const oldServer = p(sourceView.get(fact.id) ?? fact, "server");
+          const source = sourceView.get(fact.id) ?? fact;
+          const oldServer = p(source, "server");
           const specs: ActionSpec[] = [];
           // switching from a server to a REDACTED conninfo: as on create,
-          // keep the subscription disabled rather than point a running worker
-          // at the placeholder host.
-          const redacted =
-            oldServer != null && to === SUBSCRIPTION_CONNINFO_PLACEHOLDER;
-          if (redacted && p(fact, "enabled")) {
+          // leave the subscription disabled rather than point a running
+          // worker at the placeholder host. `enabled` and `twoPhase` then
+          // emit no ENABLE.
+          const redacted = movesToRedactedConninfo(fact, sourceView);
+          if (redacted && p(source, "enabled")) {
             specs.push({ sql: `ALTER SUBSCRIPTION ${name} DISABLE` });
           }
           specs.push({
@@ -261,7 +266,7 @@ export const publicationRules: Record<string, KindRules> = {
       // unrecognized parameter) and an automatic recreate is destructive, so
       // fail loudly and let the operator recreate the subscription deliberately.
       twoPhase: {
-        alter: (fact, _from, to) => {
+        alter: (fact, _from, to, _view, sourceView) => {
           const name = subscriptionName(fact);
           const major = Number(p(fact, "_serverMajor") ?? 0);
           if (major < 18) {
@@ -281,7 +286,10 @@ export const publicationRules: Record<string, KindRules> = {
               sql: `ALTER SUBSCRIPTION ${name} SET (two_phase = ${to ? "true" : "false"})`,
             },
           ];
-          if (p(fact, "enabled")) {
+          if (
+            p(fact, "enabled") &&
+            !movesToRedactedConninfo(fact, sourceView)
+          ) {
             specs.push({ sql: `ALTER SUBSCRIPTION ${name} ENABLE` });
           }
           return specs;
@@ -312,6 +320,16 @@ function subscriptionOptionParts(fact: Fact): string[] {
   bool("twoPhase", "two_phase");
   text("origin", "origin");
   return parts;
+}
+
+/** PG19: this plan moves the subscription from a server to a REDACTED
+ *  conninfo, whose real value is unrecoverable. */
+function movesToRedactedConninfo(fact: Fact, sourceView: FactView): boolean {
+  return (
+    p(sourceView.get(fact.id) ?? fact, "server") != null &&
+    p(fact, "server") == null &&
+    p(fact, "conninfo") === SUBSCRIPTION_CONNINFO_PLACEHOLDER
+  );
 }
 
 /** Operator note prepended to a statement that sets a REDACTED conninfo. */
