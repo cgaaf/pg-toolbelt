@@ -80,6 +80,7 @@ function factBase(side: Side): FactBase {
       payload: { tables: except.map((name) => ({ schema: "s", name })) },
     });
     for (const name of except) {
+      if (!side.tables.has(name)) continue; // outside the managed view
       edges.push({ from: exceptId, to: tableId(name), kind: "depends" });
       // pg_depend's pg_publication_rel row, folded onto the publication
       edges.push({ from: pubId, to: tableId(name), kind: "depends" });
@@ -98,8 +99,12 @@ const side = (
   allSequences,
 });
 
-const planSql = (from: Side, to: Side): string[] =>
-  plan(factBase(from), factBase(to)).actions.map((a) => a.sql);
+const planSql = (
+  from: Side,
+  to: Side,
+  renames: "auto" | "off" = "off",
+): string[] =>
+  plan(factBase(from), factBase(to), { renames }).actions.map((a) => a.sql);
 
 describe("publication exclusion list (PG19)", () => {
   test("a new publication carries the list and the sequence flag inline", () => {
@@ -206,6 +211,65 @@ describe("publication exclusion list (PG19)", () => {
     expect(create).toBeGreaterThanOrEqual(0);
     expect(restated).toBeGreaterThan(create);
   });
+
+  test("a rebuild keeps the exclusions of tables that stay in place", () => {
+    // Replacing t3 rebuilds the list; t1 must stay excluded in every
+    // statement, because a plan can commit between them.
+    const from = side(["t1", "t3"], ["t1", "t3"]);
+    const to = side(["t1", "t3"], ["t1", "t3"]);
+    to.tables.set("t3", "RANGE (id)");
+    expect(planSql(from, to)).toEqual([
+      `ALTER PUBLICATION "p" SET ALL TABLES EXCEPT (TABLE ONLY "s"."t1")`,
+      `DROP TABLE "s"."t3"`,
+      `CREATE TABLE "s"."t3" () PARTITION BY RANGE (id)`,
+      `ALTER PUBLICATION "p" SET ALL TABLES EXCEPT (TABLE ONLY "s"."t1", ONLY "s"."t3")`,
+    ]);
+    // Dropping t3: the same two statements around the DROP TABLE are
+    // byte-identical, so compaction keeps the second only.
+    expect(
+      planSql(
+        side(["t1", "t2", "t3"], ["t1", "t3"]),
+        side(["t1", "t2"], ["t1"]),
+      ),
+    ).toEqual([
+      `DROP TABLE "s"."t3"`,
+      `ALTER PUBLICATION "p" SET ALL TABLES EXCEPT (TABLE ONLY "s"."t1")`,
+    ]);
+  });
+
+  test("a rebuild keeps an exclusion the plan does not manage", () => {
+    // t9 is excluded but outside the managed view (a schema a policy leaves
+    // alone): the plan never drops it, so it stays excluded throughout
+    const from = side(["t1", "t3"], ["t1", "t3", "t9"]);
+    const to = side(["t1", "t3"], ["t1", "t3", "t9"]);
+    to.tables.set("t3", "RANGE (id)");
+    expect(planSql(from, to)).toEqual([
+      `ALTER PUBLICATION "p" SET ALL TABLES EXCEPT (TABLE ONLY "s"."t1", ONLY "s"."t9")`,
+      `DROP TABLE "s"."t3"`,
+      `CREATE TABLE "s"."t3" () PARTITION BY RANGE (id)`,
+      `ALTER PUBLICATION "p" SET ALL TABLES EXCEPT (TABLE ONLY "s"."t1", ONLY "s"."t3", ONLY "s"."t9")`,
+    ]);
+  });
+
+  test("an accepted rename of an excluded table needs no statement", () => {
+    // PostgreSQL holds the exclusion by OID, so the rename alone settles it
+    expect(
+      planSql(side(["t1", "t2"], ["t1"]), side(["t3", "t2"], ["t3"]), "auto"),
+    ).toEqual([`ALTER TABLE "s"."t1" RENAME TO "t3"`]);
+  });
+
+  test("a list edit takes SHARE UPDATE EXCLUSIVE, as ALTER PUBLICATION does", () => {
+    const actions = plan(
+      factBase(side(["t1", "t2"], ["t1"])),
+      factBase(side(["t1", "t2"], ["t2"])),
+    ).actions;
+    expect(actions.map((a) => a.lockClass)).toEqual(["shareUpdateExclusive"]);
+    expect(
+      plan(factBase(side(["t1"], ["t1"])), factBase(side(["t1"]))).actions.map(
+        (a) => a.lockClass,
+      ),
+    ).toEqual(["shareUpdateExclusive"]);
+  });
 });
 
 // ── every combination, replayed against a model of the catalog ──────────
@@ -236,7 +300,11 @@ function readAllObjects(
   return { except, allSequences: match[2] !== undefined };
 }
 
-function replay(sqls: string[], start: Catalog): Catalog {
+function replay(
+  sqls: string[],
+  start: Catalog,
+  afterEach: (catalog: Catalog, sql: string) => void = () => {},
+): Catalog {
   const catalog: Catalog = {
     tables: new Set(start.tables),
     publication: start.publication && {
@@ -266,6 +334,7 @@ function replay(sqls: string[], start: Catalog): Catalog {
     } else {
       throw new Error(`statement the model does not know: ${sql}`);
     }
+    afterEach(catalog, sql);
   }
   return catalog;
 }
@@ -335,9 +404,25 @@ describe("publication exclusion list: every plan leaves the desired list", () =>
                 toSequences,
                 sqls,
               });
+              // tables excluded on both sides that the plan leaves in place
+              const alwaysExcluded = [f1, f2, f3].flatMap((fate, i) =>
+                fate.source?.excluded &&
+                fate.desired?.excluded &&
+                fate.source.key === fate.desired.key
+                  ? [names[i] as string]
+                  : [],
+              );
               let end: Catalog;
               try {
-                end = replay(sqls, catalogOf(from));
+                end = replay(sqls, catalogOf(from), (catalog, sql) => {
+                  // a plan can commit between statements, so such a table
+                  // must not be published after any of them
+                  for (const name of alwaysExcluded) {
+                    if (catalog.publication?.except.has(name) === false) {
+                      throw new Error(`${name} is published after: ${sql}`);
+                    }
+                  }
+                });
               } catch (error) {
                 throw new Error(`${(error as Error).message}\n${label}`);
               }
