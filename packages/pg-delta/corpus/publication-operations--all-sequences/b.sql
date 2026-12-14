@@ -1,0 +1,8 @@
+CREATE SCHEMA pub_test;
+CREATE TABLE pub_test.orders (id SERIAL PRIMARY KEY, note text);
+CREATE SEQUENCE pub_test.ticket_seq;
+-- PG19: FOR ALL SEQUENCES (pg_publication.puballsequences).
+CREATE PUBLICATION pub_tables FOR ALL TABLES, ALL SEQUENCES;
+CREATE PUBLICATION pub_both FOR ALL TABLES;
+CREATE PUBLICATION pub_empty FOR ALL SEQUENCES;
+CREATE PUBLICATION pub_seq_only FOR ALL SEQUENCES WITH (publish = 'insert');
