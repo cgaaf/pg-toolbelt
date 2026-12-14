@@ -7,10 +7,10 @@
 # tests/security-label-proof.test.ts via tests/containers.ts::seclabelCluster.
 #
 # Build args:
-#   PG_MAJOR    — PostgreSQL major version (15 / 17 / 18)
+#   PG_MAJOR    — PostgreSQL major version (15 / 17 / 18 / 19)
 #   PG_BRANCH   — matching PostgreSQL git branch (e.g. REL_17_STABLE)
 #   ALPINE_TAG  — Alpine base tag that ships postgresql<PG_MAJOR>-dev
-#                 (pg15 → 3.19; pg17/18 → 3.23)
+#                 (pg15 → 3.19; pg17/18 → 3.23; pg19 → 3.25)
 
 # Global build args (re-declared inside each stage that uses them)
 ARG PG_MAJOR=17
